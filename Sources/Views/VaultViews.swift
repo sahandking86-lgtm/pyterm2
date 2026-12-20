@@ -104,107 +104,164 @@ struct FolderView: View {
     @State private var opened: Opened?
     @State private var errorText: String?
 
-    var body: some View {
-        let items = store.children(of: folder)
-        let media = items.filter(\.isMedia)
+    private let pickFilter: PHPickerFilter = .any(of: [PHPickerFilter.images, PHPickerFilter.videos])
+
+    private var items: [Node] { store.children(of: folder) }
+    private var media: [Node] { items.filter { $0.isMedia } }
+
+    private var renameBinding: Binding<Bool> {
+        Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })
+    }
+    private var deleteBinding: Binding<Bool> {
+        Binding(get: { toDelete != nil }, set: { if !$0 { toDelete = nil } })
+    }
+    private var errorBinding: Binding<Bool> {
+        Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })
+    }
+
+    // MARK: pieces of the screen (kept small so the compiler can type-check them)
+    private var emptyView: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "tray").font(.system(size: 44))
+            Text("Empty")
+        }
+        .foregroundStyle(.secondary)
+    }
+
+    private var listView: some View {
+        List {
+            ForEach(items) { n in
+                row(n, media)
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+    }
+
+    private var galleryView: some View {
+        ScrollView {
+            GalleryView(items: media) { idx in
+                opened = Opened(id: idx)
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+
+    @ViewBuilder
+    private var busyOverlay: some View {
+        if let b = store.busy {
+            ZStack {
+                Color.black.opacity(0.45).ignoresSafeArea()
+                VStack(spacing: 12) {
+                    ProgressView(value: store.progress)
+                    Text(b).font(.footnote)
+                }
+                .padding(20)
+                .frame(width: 260)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+            }
+        }
+    }
+
+    private var content: some View {
         ZStack {
             Theme.bg.ignoresSafeArea()
             if photoMode && !media.isEmpty {
-                ScrollView {
-                    GalleryView(items: media) { opened = Opened(id: $0) }
-                        .padding(.horizontal, 2)
-                }
+                galleryView
             } else if items.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "tray").font(.system(size: 44))
-                    Text("Empty")
-                }
-                .foregroundStyle(.secondary)
+                emptyView
             } else {
-                List {
-                    ForEach(items) { n in row(n, media) }
-                }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
+                listView
             }
-            if let b = store.busy {
-                ZStack {
-                    Color.black.opacity(0.45).ignoresSafeArea()
-                    VStack(spacing: 12) {
-                        ProgressView(value: store.progress)
-                        Text(b).font(.footnote)
-                    }
-                    .padding(20)
-                    .frame(width: 260)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
-                }
-            }
+            busyOverlay
         }
-        .navigationTitle(store.name(of: folder))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                if folder == nil {
-                    Button { session.lock() } label: { Image(systemName: "lock.fill") }
-                }
-            }
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                if !media.isEmpty {
-                    Button(photoMode ? "Files" : "Photo mode") {
-                        withAnimation { photoMode.toggle() }
-                    }
-                }
-                Menu {
-                    Button("New Folder", systemImage: "folder.badge.plus") { text = ""; showNew = true }
-                    Button("Import from Photos", systemImage: "photo") { showPhotos = true }
-                    Button("Import from Files", systemImage: "doc") { showFiles = true }
-                } label: {
-                    Image(systemName: "plus.circle.fill")
-                }
+    }
+
+    private var addMenu: some View {
+        Menu {
+            Button("New Folder", systemImage: "folder.badge.plus") { text = ""; showNew = true }
+            Button("Import from Photos", systemImage: "photo") { showPhotos = true }
+            Button("Import from Files", systemImage: "doc") { showFiles = true }
+        } label: {
+            Image(systemName: "plus.circle.fill")
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var toolbarItems: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            if folder == nil {
+                Button { session.lock() } label: { Image(systemName: "lock.fill") }
             }
         }
-        .photosPicker(isPresented: $showPhotos, selection: $picked,
-                      matching: .any(of: [.images, .videos]), preferredItemEncoding: .current)
-        .onChange(of: picked) { _, items in
-            if !items.isEmpty { importPicked(items) }
-        }
-        .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item],
-                      allowsMultipleSelection: true) { r in
-            if case .success(let urls) = r { importFiles(urls) }
-        }
-        .fullScreenCover(item: $opened) { o in
-            MediaPager(items: store.children(of: folder).filter(\.isMedia), index: o.id)
-                .environmentObject(store)
-        }
-        .sheet(item: $moving) { n in
-            MoveSheet(node: n).environmentObject(store)
-        }
-        .alert("New folder", isPresented: $showNew) {
-            TextField("Name", text: $text)
-            Button("Create") {
-                let t = text.trimmingCharacters(in: .whitespaces)
-                if !t.isEmpty { store.addFolder(t, in: folder) }
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            if !media.isEmpty {
+                Button(photoMode ? "Files" : "Photo mode") {
+                    withAnimation { photoMode.toggle() }
+                }
             }
-            Button("Cancel", role: .cancel) {}
+            addMenu
         }
-        .alert("Rename", isPresented: Binding(get: { renaming != nil },
-                                              set: { if !$0 { renaming = nil } }),
-               presenting: renaming) { n in
-            TextField("Name", text: $text)
-            Button("Save") { store.rename(n.id, to: text) }
-            Button("Cancel", role: .cancel) {}
-        }
-        .confirmationDialog("Delete this item?",
-                            isPresented: Binding(get: { toDelete != nil },
-                                                 set: { if !$0 { toDelete = nil } }),
-                            titleVisibility: .visible,
-                            presenting: toDelete) { n in
-            Button("Delete \"\(n.name)\"", role: .destructive) { store.delete(n.id) }
-        }
-        .alert("Error", isPresented: Binding(get: { errorText != nil },
-                                             set: { if !$0 { errorText = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: { Text(errorText ?? "") }
+    }
+
+    private var stage1: some View {
+        content
+            .navigationTitle(store.name(of: folder))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { toolbarItems }
+    }
+
+    private var stage2: some View {
+        stage1
+            .photosPicker(isPresented: $showPhotos, selection: $picked,
+                          matching: pickFilter, preferredItemEncoding: .current)
+            .onChange(of: picked) { _, newItems in
+                if !newItems.isEmpty { importPicked(newItems) }
+            }
+            .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item],
+                          allowsMultipleSelection: true) { result in
+                if case .success(let urls) = result { importFiles(urls) }
+            }
+    }
+
+    private var stage3: some View {
+        stage2
+            .fullScreenCover(item: $opened) { o in
+                MediaPager(items: media, index: o.id).environmentObject(store)
+            }
+            .sheet(item: $moving) { n in
+                MoveSheet(node: n).environmentObject(store)
+            }
+    }
+
+    private var stage4: some View {
+        stage3
+            .alert("New folder", isPresented: $showNew) {
+                TextField("Name", text: $text)
+                Button("Create") {
+                    let t = text.trimmingCharacters(in: .whitespaces)
+                    if !t.isEmpty { store.addFolder(t, in: folder) }
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+            .alert("Rename", isPresented: renameBinding, presenting: renaming) { n in
+                TextField("Name", text: $text)
+                Button("Save") { store.rename(n.id, to: text) }
+                Button("Cancel", role: .cancel) {}
+            }
+    }
+
+    var body: some View {
+        stage4
+            .confirmationDialog("Delete this item?", isPresented: deleteBinding,
+                                titleVisibility: .visible, presenting: toDelete) { n in
+                Button("Delete \"\(n.name)\"", role: .destructive) { store.delete(n.id) }
+            }
+            .alert("Error", isPresented: errorBinding) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(errorText ?? "")
+            }
     }
 
     @ViewBuilder
@@ -291,18 +348,27 @@ struct MoveSheet: View {
     @Environment(\.dismiss) private var dismiss
     let node: Node
 
+    private var targets: [Node] {
+        store.nodes.filter { f in
+            f.isFolder && f.id != node.id && !store.isDescendant(f.id, of: node.id)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
                 Button("Vault (top level)") { go(nil) }
-                ForEach(store.nodes.filter { $0.isFolder && $0.id != node.id
-                    && !store.isDescendant($0.id, of: node.id) }) { f in
+                ForEach(targets) { f in
                     Button(store.path(of: f.id)) { go(f.id) }
                 }
             }
             .navigationTitle("Move to")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .topBarLeading) { Button("Cancel") { dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
         }
     }
 
