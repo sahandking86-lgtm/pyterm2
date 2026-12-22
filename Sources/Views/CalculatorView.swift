@@ -81,23 +81,24 @@ struct CalculatorView: View {
         .background(Color.black.ignoresSafeArea())
     }
 
-    @ViewBuilder
+    private func keyFill(_ k: String) -> Color {
+        if "÷×−+=".contains(k) { return Color(red: 1, green: 0.62, blue: 0.04) }
+        if k == "AC" || k == "⌫" { return Color(white: 0.65) }
+        return Color(white: 0.20)
+    }
+
+    private func keyText(_ k: String) -> Color {
+        (k == "AC" || k == "⌫") ? Color.black : Color.white
+    }
+
     private func key(_ k: String) -> some View {
-        let isOp = "÷×−+=".contains(k)
-        let isFn = k == "AC" || k == "⌫"
-        Button { press(k) } label: {
-            Text(k)
-                .font(.system(size: big ? 38 : 30, weight: .medium))
-                .frame(maxWidth: .infinity, minHeight: big ? 100 : 74)
-                .background(
-                    isOp ? Color(red: 1, green: 0.62, blue: 0.1)
-                         : (isFn ? Color(white: 0.32) : Color(white: 0.17)),
-                    in: RoundedRectangle(cornerRadius: 24))
-                .foregroundStyle(.white)
-        }
+        Button { press(k) } label: { Text(k) }
+            .buttonStyle(CalcButtonStyle(fill: keyFill(k), text: keyText(k),
+                                         height: big ? 100 : 74, fontSize: big ? 38 : 30))
     }
 
     private func press(_ k: String) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         message = nil
         switch k {
         case "AC":
@@ -154,5 +155,22 @@ struct CalculatorView: View {
             firstSetup = typed
             hint = "Enter the exact same calculation again, press ="
         }
+    }
+}
+
+struct CalcButtonStyle: ButtonStyle {
+    let fill: Color
+    let text: Color
+    let height: CGFloat
+    let fontSize: CGFloat
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: fontSize, weight: .medium))
+            .foregroundStyle(text)
+            .frame(maxWidth: .infinity, minHeight: height)
+            .background(fill, in: Capsule())
+            .brightness(configuration.isPressed ? 0.18 : 0)
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
     }
 }

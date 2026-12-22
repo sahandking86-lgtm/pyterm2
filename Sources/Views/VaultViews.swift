@@ -2,12 +2,6 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 
-enum Theme {
-    static let bg = Color(red: 0.05, green: 0.06, blue: 0.08)
-    static let row = Color(white: 0.11)
-    static let accent = Color(red: 0.30, green: 0.85, blue: 0.70)
-}
-
 // Copies a picked photo/video (APFS clone, fast) so it can be encrypted from disk.
 struct PickedFile: Transferable {
     let url: URL
@@ -48,44 +42,154 @@ struct VaultRoot: View {
     var body: some View {
         NavigationStack {
             FolderView(folder: nil)
-                .navigationDestination(for: UUID.self) { FolderView(folder: $0) }
+                .navigationDestination(for: UUID.self) { id in
+                    FolderView(folder: id)
+                }
         }
+    }
+}
+
+// MARK: - Small building blocks
+
+struct HeroCard: View {
+    @EnvironmentObject var store: VaultStore
+
+    private var summary: String {
+        let files = store.nodes.filter { !$0.isFolder }
+        let bytes = files.reduce(Int64(0)) { $0 + $1.size }
+        let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        return "\(files.count) files · \(size)"
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                Circle().fill(Theme.gradient).frame(width: 54, height: 54)
+                Image(systemName: "lock.open.fill")
+                    .font(.title3)
+                    .foregroundStyle(.black.opacity(0.75))
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Vault unlocked").font(.headline)
+                Text(summary).font(.subheadline).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "checkmark.shield.fill")
+                .font(.title2)
+                .foregroundStyle(Theme.accent.opacity(0.8))
+        }
+        .padding(16)
+        .card(radius: 24)
+    }
+}
+
+struct FolderTile: View {
+    @EnvironmentObject var store: VaultStore
+    let node: Node
+
+    private var countText: String {
+        let n = store.nodes.filter { $0.parent == node.id }.count
+        return n == 1 ? "1 item" : "\(n) items"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Theme.tile(for: node.id))
+                    .frame(width: 46, height: 46)
+                Image(systemName: "folder.fill")
+                    .font(.title3)
+                    .foregroundStyle(.white)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(node.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Text(countText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .card(radius: 20)
     }
 }
 
 struct RowLabel: View {
-    @EnvironmentObject var store: VaultStore
     let node: Node
 
-    var body: some View {
-        HStack(spacing: 12) {
-            if node.isMedia {
-                ThumbCell(node: node)
-                    .frame(width: 46, height: 46)
-                    .clipShape(RoundedRectangle(cornerRadius: 9))
-            } else {
-                Image(systemName: node.isFolder ? "folder.fill" : "doc.fill")
-                    .font(.title3)
-                    .foregroundStyle(node.isFolder ? Theme.accent : .gray)
-                    .frame(width: 46, height: 46)
-                    .background(Color(white: 0.17), in: RoundedRectangle(cornerRadius: 9))
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(node.name).lineLimit(1)
-                Text(subtitle).font(.caption).foregroundStyle(.secondary)
-            }
+    private var subtitle: String {
+        let size = ByteCountFormatter.string(fromByteCount: node.size, countStyle: .file)
+        switch node.kind {
+        case .image: return "Photo · \(size)"
+        case .video: return "Video · \(size)"
+        default:
+            let e = node.ext.isEmpty ? "File" : node.ext.uppercased()
+            return "\(e) · \(size)"
         }
-        .padding(.vertical, 2)
     }
 
-    private var subtitle: String {
-        if node.isFolder {
-            let n = store.nodes.filter { $0.parent == node.id }.count
-            return n == 1 ? "1 item" : "\(n) items"
+    @ViewBuilder
+    private var leading: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        if node.isMedia {
+            ThumbCell(node: node)
+                .frame(width: 56, height: 56)
+                .clipShape(shape)
+        } else {
+            Image(systemName: "doc.fill")
+                .font(.title3)
+                .foregroundStyle(.white.opacity(0.7))
+                .frame(width: 56, height: 56)
+                .background(Color.white.opacity(0.08), in: shape)
         }
-        return ByteCountFormatter.string(fromByteCount: node.size, countStyle: .file)
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            leading
+            VStack(alignment: .leading, spacing: 3) {
+                Text(node.name).font(.subheadline.weight(.medium)).lineLimit(1)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .contentShape(Rectangle())
     }
 }
+
+struct ModePill: View {
+    @Binding var photoMode: Bool
+
+    var body: some View {
+        HStack(spacing: 4) {
+            segment("Files", "folder.fill", !photoMode, false)
+            segment("Photo mode", "photo.on.rectangle.angled", photoMode, true)
+        }
+        .padding(4)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.stroke, lineWidth: 1))
+    }
+
+    private func segment(_ title: String, _ icon: String, _ on: Bool, _ target: Bool) -> some View {
+        Button {
+            withAnimation(.snappy) { photoMode = target }
+        } label: {
+            Label(title, systemImage: icon)
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .foregroundStyle(on ? Color.black.opacity(0.85) : Color.white.opacity(0.75))
+                .background(on ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Color.clear), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Folder screen
 
 struct FolderView: View {
     @EnvironmentObject var store: VaultStore
@@ -105,9 +209,13 @@ struct FolderView: View {
     @State private var errorText: String?
 
     private let pickFilter: PHPickerFilter = .any(of: [PHPickerFilter.images, PHPickerFilter.videos])
+    private let folderCols = [GridItem(.adaptive(minimum: 170), spacing: 12)]
+    private let fileCols = [GridItem(.adaptive(minimum: 340), spacing: 10)]
 
     private var items: [Node] { store.children(of: folder) }
     private var media: [Node] { items.filter { $0.isMedia } }
+    private var folders: [Node] { items.filter { $0.isFolder } }
+    private var files: [Node] { items.filter { !$0.isFolder } }
 
     private var renameBinding: Binding<Bool> {
         Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })
@@ -119,31 +227,129 @@ struct FolderView: View {
         Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })
     }
 
-    // MARK: pieces of the screen (kept small so the compiler can type-check them)
-    private var emptyView: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "tray").font(.system(size: 44))
-            Text("Empty")
-        }
-        .foregroundStyle(.secondary)
+    // MARK: sections
+    private func sectionTitle(_ t: String) -> some View {
+        Text(t)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .textCase(.uppercase)
+            .padding(.leading, 4)
     }
 
-    private var listView: some View {
-        List {
-            ForEach(items) { n in
-                row(n, media)
+    private var emptyState: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle().fill(Theme.card).frame(width: 96, height: 96)
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 40))
+                    .foregroundStyle(Theme.gradient)
+            }
+            Text("Nothing here yet").font(.headline)
+            Text("Tap + to add a folder or import photos, videos and files.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 50)
+    }
+
+    @ViewBuilder
+    private var foldersSection: some View {
+        if !folders.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                sectionTitle("Folders")
+                LazyVGrid(columns: folderCols, spacing: 12) {
+                    ForEach(folders) { n in
+                        folderCell(n)
+                    }
+                }
             }
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
     }
 
-    private var galleryView: some View {
+    @ViewBuilder
+    private var filesSection: some View {
+        if !files.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                sectionTitle("Files")
+                LazyVGrid(columns: fileCols, spacing: 10) {
+                    ForEach(files) { n in
+                        fileRow(n)
+                    }
+                }
+            }
+        }
+    }
+
+    private func folderCell(_ n: Node) -> some View {
+        ZStack(alignment: .topTrailing) {
+            NavigationLink(value: n.id) { FolderTile(node: n) }
+                .buttonStyle(.plain)
+            nodeMenu(n)
+        }
+        .contextMenu { nodeActions(n) }
+    }
+
+    private func fileRow(_ n: Node) -> some View {
+        HStack(spacing: 0) {
+            Button {
+                if n.isMedia {
+                    opened = Opened(id: media.firstIndex(where: { $0.id == n.id }) ?? 0)
+                }
+            } label: {
+                RowLabel(node: n)
+            }
+            .buttonStyle(.plain)
+            nodeMenu(n)
+        }
+        .padding(.trailing, 4)
+        .card(radius: 18)
+        .contextMenu { nodeActions(n) }
+    }
+
+    @ViewBuilder
+    private func nodeActions(_ n: Node) -> some View {
+        Button("Rename", systemImage: "pencil") { text = n.name; renaming = n }
+        Button("Move", systemImage: "folder") { moving = n }
+        if !n.isFolder {
+            Button("Export", systemImage: "square.and.arrow.up") { export(n) }
+        }
+        Button("Delete", systemImage: "trash", role: .destructive) { toDelete = n }
+    }
+
+    private func nodeMenu(_ n: Node) -> some View {
+        Menu {
+            nodeActions(n)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 42, height: 42)
+                .contentShape(Rectangle())
+        }
+    }
+
+    // MARK: main content
+    private var scrollContent: some View {
         ScrollView {
-            GalleryView(items: media) { idx in
-                opened = Opened(id: idx)
+            VStack(alignment: .leading, spacing: 20) {
+                if folder == nil { HeroCard() }
+                if !media.isEmpty {
+                    ModePill(photoMode: $photoMode).frame(maxWidth: .infinity)
+                }
+                if items.isEmpty {
+                    emptyState
+                } else if photoMode && !media.isEmpty {
+                    GalleryView(items: media) { idx in opened = Opened(id: idx) }
+                } else {
+                    foldersSection
+                    filesSection
+                }
             }
-            .padding(.horizontal, 2)
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 120)
         }
     }
 
@@ -151,63 +357,63 @@ struct FolderView: View {
     private var busyOverlay: some View {
         if let b = store.busy {
             ZStack {
-                Color.black.opacity(0.45).ignoresSafeArea()
-                VStack(spacing: 12) {
-                    ProgressView(value: store.progress)
-                    Text(b).font(.footnote)
+                Color.black.opacity(0.5).ignoresSafeArea()
+                VStack(spacing: 14) {
+                    ProgressView(value: store.progress).tint(Theme.accent)
+                    Text(b).font(.subheadline.weight(.medium))
+                    Text("\(Int(store.progress * 100))%")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .padding(20)
-                .frame(width: 260)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .padding(22)
+                .frame(width: 280)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             }
         }
     }
 
-    private var content: some View {
-        ZStack {
-            Theme.bg.ignoresSafeArea()
-            if photoMode && !media.isEmpty {
-                galleryView
-            } else if items.isEmpty {
-                emptyView
-            } else {
-                listView
-            }
-            busyOverlay
-        }
-    }
-
-    private var addMenu: some View {
+    private var fab: some View {
         Menu {
             Button("New Folder", systemImage: "folder.badge.plus") { text = ""; showNew = true }
             Button("Import from Photos", systemImage: "photo") { showPhotos = true }
             Button("Import from Files", systemImage: "doc") { showFiles = true }
         } label: {
-            Image(systemName: "plus.circle.fill")
+            Image(systemName: "plus")
+                .font(.title2.weight(.bold))
+                .foregroundStyle(.black.opacity(0.8))
+                .frame(width: 62, height: 62)
+                .background(Theme.gradient, in: Circle())
+                .shadow(color: Theme.accent.opacity(0.45), radius: 14, y: 6)
         }
+        .padding(22)
+    }
+
+    private var content: some View {
+        ZStack {
+            AppBackground()
+            scrollContent
+            busyOverlay
+        }
+        .overlay(alignment: .bottomTrailing) { fab }
     }
 
     @ToolbarContentBuilder
     private var toolbarItems: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
             if folder == nil {
-                Button { session.lock() } label: { Image(systemName: "lock.fill") }
-            }
-        }
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            if !media.isEmpty {
-                Button(photoMode ? "Files" : "Photo mode") {
-                    withAnimation { photoMode.toggle() }
+                Button { session.lock() } label: {
+                    Image(systemName: "lock.fill")
                 }
             }
-            addMenu
         }
     }
 
+    // MARK: modifier stages (kept small so the compiler can type-check them)
     private var stage1: some View {
         content
             .navigationTitle(store.name(of: folder))
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarTitleDisplayMode(.large)
+            .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar { toolbarItems }
     }
 
@@ -262,34 +468,6 @@ struct FolderView: View {
             } message: {
                 Text(errorText ?? "")
             }
-    }
-
-    @ViewBuilder
-    private func row(_ n: Node, _ media: [Node]) -> some View {
-        Group {
-            if n.isFolder {
-                NavigationLink(value: n.id) { RowLabel(node: n) }
-            } else if n.isMedia {
-                Button {
-                    opened = Opened(id: media.firstIndex(where: { $0.id == n.id }) ?? 0)
-                } label: { RowLabel(node: n) }
-                .buttonStyle(.plain)
-            } else {
-                RowLabel(node: n)
-            }
-        }
-        .listRowBackground(Theme.row)
-        .contextMenu {
-            Button("Rename", systemImage: "pencil") { text = n.name; renaming = n }
-            Button("Move", systemImage: "folder") { moving = n }
-            if !n.isFolder {
-                Button("Export", systemImage: "square.and.arrow.up") { export(n) }
-            }
-            Button("Delete", systemImage: "trash", role: .destructive) { toDelete = n }
-        }
-        .swipeActions {
-            Button(role: .destructive) { toDelete = n } label: { Label("Delete", systemImage: "trash") }
-        }
     }
 
     // MARK: actions
@@ -358,10 +536,14 @@ struct MoveSheet: View {
         NavigationStack {
             List {
                 Button("Vault (top level)") { go(nil) }
+                    .listRowBackground(Theme.card)
                 ForEach(targets) { f in
                     Button(store.path(of: f.id)) { go(f.id) }
+                        .listRowBackground(Theme.card)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(AppBackground())
             .navigationTitle("Move to")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

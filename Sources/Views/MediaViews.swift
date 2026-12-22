@@ -10,16 +10,24 @@ struct GalleryView: View {
     let items: [Node]
     let onOpen: (Int) -> Void
     @Environment(\.horizontalSizeClass) private var hSize
-    private var cols: [GridItem] { [GridItem(.adaptive(minimum: hSize == .regular ? 180 : 104), spacing: 2)] }
+
+    private var cols: [GridItem] {
+        [GridItem(.adaptive(minimum: hSize == .regular ? 190 : 108), spacing: 8)]
+    }
 
     var body: some View {
-        LazyVGrid(columns: cols, spacing: 2) {
+        LazyVGrid(columns: cols, spacing: 8) {
             ForEach(Array(items.enumerated()), id: \.element.id) { i, n in
-                ThumbCell(node: n)
-                    .contentShape(Rectangle())
-                    .onTapGesture { onOpen(i) }
+                tile(i, n)
             }
         }
+    }
+
+    private func tile(_ i: Int, _ n: Node) -> some View {
+        ThumbCell(node: n)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(Rectangle())
+            .onTapGesture { onOpen(i) }
     }
 }
 
@@ -27,6 +35,16 @@ struct ThumbCell: View {
     @EnvironmentObject var store: VaultStore
     let node: Node
     @State private var img: UIImage?
+
+    private var videoBadge: some View {
+        Image(systemName: "play.fill")
+            .font(.system(size: 10, weight: .bold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(.black.opacity(0.55), in: Capsule())
+            .padding(6)
+    }
 
     var body: some View {
         Color(white: 0.13)
@@ -39,9 +57,7 @@ struct ThumbCell: View {
                 }
             }
             .overlay(alignment: .bottomLeading) {
-                if node.kind == .video {
-                    Image(systemName: "play.fill").font(.caption2).padding(5).foregroundStyle(.white)
-                }
+                if node.kind == .video { videoBadge }
             }
             .clipped()
             .task { img = await store.thumbnail(for: node) }
@@ -54,22 +70,55 @@ struct MediaPager: View {
     @State var index: Int
     @Environment(\.dismiss) private var dismiss
 
+    private var title: String {
+        items.indices.contains(index) ? items[index].name : ""
+    }
+
+    private var pages: some View {
+        TabView(selection: $index) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { i, n in
+                MediaPage(node: n, active: i == index).tag(i)
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        .ignoresSafeArea()
+    }
+
+    private var caption: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title).font(.footnote.weight(.semibold)).lineLimit(1)
+            Text("\(index + 1) of \(items.count)").font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: Capsule())
+    }
+
+    private var closeButton: some View {
+        Button { dismiss() } label: {
+            Image(systemName: "xmark")
+                .font(.headline)
+                .foregroundStyle(.white)
+                .frame(width: 42, height: 42)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+    }
+
+    private var topBar: some View {
+        HStack {
+            caption
+            Spacer()
+            closeButton
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+    }
+
     var body: some View {
-        ZStack(alignment: .topTrailing) {
+        ZStack(alignment: .top) {
             Color.black.ignoresSafeArea()
-            TabView(selection: $index) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { i, n in
-                    MediaPage(node: n, active: i == index).tag(i)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .ignoresSafeArea()
-            Button { dismiss() } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title)
-                    .foregroundStyle(.white.opacity(0.85))
-                    .padding()
-            }
+            pages
+            topBar
         }
     }
 }
