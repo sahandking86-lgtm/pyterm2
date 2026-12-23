@@ -64,23 +64,45 @@ struct ThumbCell: View {
     }
 }
 
-// MARK: - Full-screen pager
+// MARK: - Full-screen pager (snaps exactly one page per swipe)
 struct MediaPager: View {
     let items: [Node]
-    @State var index: Int
+    private let startIndex: Int
+    @State private var current: Int?
+    @State private var zoomed = false
     @Environment(\.dismiss) private var dismiss
+
+    init(items: [Node], index: Int) {
+        self.items = items
+        self.startIndex = index
+        _current = State(initialValue: index)
+    }
+
+    private var index: Int { current ?? startIndex }
 
     private var title: String {
         items.indices.contains(index) ? items[index].name : ""
     }
 
     private var pages: some View {
-        TabView(selection: $index) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { i, n in
-                MediaPage(node: n, active: i == index).tag(i)
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 0) {
+                    ForEach(Array(items.indices), id: \.self) { i in
+                        MediaPage(node: items[i], active: i == index, zoomed: $zoomed)
+                            .containerRelativeFrame([.horizontal, .vertical])
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id: $current)
+            .scrollDisabled(zoomed)
+            .scrollIndicators(.hidden)
+            .onAppear {
+                DispatchQueue.main.async { proxy.scrollTo(startIndex, anchor: .leading) }
             }
         }
-        .tabViewStyle(.page(indexDisplayMode: .never))
         .ignoresSafeArea()
     }
 
@@ -127,68 +149,95 @@ struct MediaPage: View {
     @EnvironmentObject var store: VaultStore
     let node: Node
     let active: Bool
+    @Binding var zoomed: Bool
     @State private var image: UIImage?
     @State private var video: VideoSource?
 
-    var body: some View {
-        Group {
-            if node.kind == .image {
-                if let image { ZoomableImage(image: image) } else { ProgressView().tint(.white) }
-            } else if let video {
-                VideoPlayer(player: video.player)
+    @ViewBuilder
+    private var content: some View {
+        if node.kind == .image {
+            if let image {
+                ZoomableImage(image: image, zoomed: $zoomed)
             } else {
                 ProgressView().tint(.white)
             }
+        } else if let video {
+            VideoPlayer(player: video.player)
+        } else {
+            ProgressView().tint(.white)
         }
-        .task(id: active) {
-            if active {
-                if node.kind == .image {
-                    if image == nil { image = await store.fullImage(node) }
-                } else {
-                    if video == nil { video = store.videoSource(node) }
-                    video?.player.play()
-                }
+    }
+
+    var body: some View {
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            .task(id: active) { await sync() }
+            .onDisappear { video?.player.pause() }
+    }
+
+    private func sync() async {
+        if active {
+            if node.kind == .image {
+                if image == nil { image = await store.fullImage(node) }
             } else {
-                video?.player.pause()
-                image = nil          // free memory for pages you swiped away from
+                if video == nil { video = store.videoSource(node) }
+                video?.player.play()
             }
+        } else {
+            video?.player.pause()
+            if image != nil { zoomed = false }
+            image = nil            // free memory for pages you swiped away from
         }
-        .onDisappear { video?.player.pause() }
     }
 }
 
 struct ZoomableImage: View {
     let image: UIImage
+    @Binding var zoomed: Bool
     @State private var scale: CGFloat = 1
     @State private var base: CGFloat = 1
     @State private var offset: CGSize = .zero
     @State private var lastOffset: CGSize = .zero
+
+    private var pan: some Gesture {
+        DragGesture()
+            .onChanged { v in
+                guard scale > 1 else { return }
+                offset = CGSize(width: lastOffset.width + v.translation.width,
+                                height: lastOffset.height + v.translation.height)
+            }
+            .onEnded { _ in lastOffset = offset }
+    }
+
+    private var pinch: some Gesture {
+        MagnifyGesture()
+            .onChanged { v in
+                scale = max(1, base * v.magnification)
+                zoomed = scale > 1.01
+            }
+            .onEnded { _ in
+                if scale < 1.05 { reset() } else { base = scale }
+            }
+    }
 
     var body: some View {
         Image(uiImage: image)
             .resizable()
             .scaledToFit()
             .scaleEffect(scale)
-            .offset(offset)
-            .gesture(
-                DragGesture()
-                    .onChanged { offset = CGSize(width: lastOffset.width + $0.translation.width,
-                                                 height: lastOffset.height + $0.translation.height) }
-                    .onEnded { _ in lastOffset = offset },
-                including: scale > 1 ? .all : .subviews)   // pan only when zoomed, so paging still works
-            .simultaneousGesture(
-                MagnifyGesture()
-                    .onChanged { scale = max(1, base * $0.magnification) }
-                    .onEnded { _ in
-                        if scale < 1.05 { reset() } else { base = scale }
-                    })
+            .offset(scale > 1 ? offset : .zero)
+            .gesture(pan, including: scale > 1 ? .all : .subviews)
+            .simultaneousGesture(pinch)
             .onTapGesture(count: 2) {
-                withAnimation { if scale > 1 { reset() } else { scale = 2.5; base = 2.5 } }
+                withAnimation {
+                    if scale > 1 { reset() } else { scale = 2.5; base = 2.5; zoomed = true }
+                }
             }
     }
 
     private func reset() {
-        scale = 1; base = 1; offset = .zero; lastOffset = .zero
+        scale = 1; base = 1; offset = .zero; lastOffset = .zero; zoomed = false
     }
 }
 
@@ -232,12 +281,10 @@ final class VideoSource: NSObject, AVAssetResourceLoaderDelegate {
         }
         if let dr = req.dataRequest {
             var offset = dr.requestedOffset
-            var end: Int64
-            if dr.requestsAllDataToEndOfResource {
-                end = min(size, offset + 24 * 1024 * 1024)   // serve in windows; player asks for more
-            } else {
-                end = min(size, offset + Int64(dr.requestedLength))
-            }
+            let openCap: Int64 = 24 * 1024 * 1024      // "to end of file" requests: serve in windows
+            let hardCap: Int64 = 128 * 1024 * 1024     // never buffer more than this in one request
+            let wanted: Int64 = dr.requestsAllDataToEndOfResource ? openCap : min(Int64(dr.requestedLength), hardCap)
+            let end: Int64 = min(size, offset + wanted)
             while offset < end {
                 if req.isCancelled { return }
                 let n = Int(min(Int64(1 << 20), end - offset))
