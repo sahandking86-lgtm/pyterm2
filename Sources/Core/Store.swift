@@ -22,7 +22,9 @@ struct Node: Codable, Identifiable, Hashable {
 @MainActor
 final class VaultStore: ObservableObject {
     @Published private(set) var nodes: [Node] = []
-    @Published var busy: String?
+    @Published var busy: String? {
+        didSet { UIApplication.shared.isIdleTimerDisabled = (busy != nil) }   // no screen auto-lock mid-import
+    }
     @Published var progress: Double = 0
     private(set) var key: SymmetricKey?
     private let thumbCache = NSCache<NSString, UIImage>()
@@ -141,6 +143,10 @@ final class VaultStore: ObservableObject {
         let id = UUID()
         let dst = Paths.blob(id.uuidString)
         let total = Double((try? src.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 1)
+        try Self.requireFreeSpace(Int64(total) + 256 * 1024 * 1024, at: Paths.root)
+        // ask iOS for extra time if the user switches app mid-import
+        let bg = UIApplication.shared.beginBackgroundTask(withName: "vault-import", expirationHandler: nil)
+        defer { UIApplication.shared.endBackgroundTask(bg) }
         progress = 0
 
         let size: Int64
@@ -171,6 +177,35 @@ final class VaultStore: ObservableObject {
         nodes.append(Node(id: id, name: name, parent: parent, kind: kind,
                           size: size, ext: ext, created: Date(), thumb: thumbID))
         save()
+    }
+
+    nonisolated static func requireFreeSpace(_ needed: Int64, at url: URL) throws {
+        let free = (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage) ?? nil
+        if let free, free < needed {
+            let f = ByteCountFormatter.string(fromByteCount: free, countStyle: .file)
+            let n = ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)
+            throw VaultBackup.Failure(message: "Not enough free space: \(n) needed, only \(f) available.")
+        }
+    }
+
+    /// Imports a whole folder (recursively), keeping its structure.
+    func importFolder(at url: URL, parent: UUID?) async throws {
+        guard key != nil else { return }
+        let folderID = UUID()
+        nodes.append(Node(id: folderID, name: url.lastPathComponent, parent: parent, kind: .folder))
+        save()
+        let kids = try FileManager.default.contentsOfDirectory(
+            at: url, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+        for k in kids {
+            let isDir = (try? k.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDir {
+                try await importFolder(at: k, parent: folderID)
+            } else {
+                busy = "Encrypting \(k.lastPathComponent)…"
+                try await importFile(at: k, name: k.lastPathComponent, parent: folderID)
+            }
+        }
     }
 
     nonisolated static func kind(forExt ext: String) -> Kind {
@@ -232,11 +267,13 @@ final class VaultStore: ObservableObject {
     /// Decrypts to a temp file for the share sheet (Save to Photos / Files).
     func export(_ node: Node) async throws -> URL {
         guard let key else { throw CocoaError(.fileReadNoPermission) }
+        try Self.requireFreeSpace(node.size + 256 * 1024 * 1024, at: FileManager.default.temporaryDirectory)
+        let totalBytes = Double(max(node.size, 1))
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("x-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let dest = dir.appendingPathComponent(node.name)
-        try await Task.detached { () throws -> Void in
+        try await Task.detached { [weak self] () throws -> Void in
             let r = try BlobReader(url: Paths.blob(node.id.uuidString), id: node.id,
                                    key: key, plainSize: node.size)
             FileManager.default.createFile(atPath: dest.path, contents: nil)
@@ -249,6 +286,8 @@ final class VaultStore: ObservableObject {
                     try h.write(contentsOf: d)
                     off += Int64(d.count)
                 }
+                let done = off
+                Task { @MainActor in self?.progress = min(1, Double(done) / totalBytes) }
             }
         }.value
         return dest

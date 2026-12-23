@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import CryptoKit
 
 enum Stage { case setupKey, setupCalc, terminal, calculator, vault }
@@ -11,11 +12,28 @@ final class Session: ObservableObject {
     private var config: VaultConfig?
     private var pass = ""
     private var tempPass = ""
+    private var lockWhenIdle = false
+    private var idleWatcher: AnyCancellable?
 
     init() {
         let cfg = Session.loadConfig()
         config = cfg
         stage = cfg == nil ? .setupKey : .terminal
+        // if the app was sent to the background during a long import, lock as soon as it finishes
+        idleWatcher = store.$busy.sink { [weak self] busy in
+            guard busy == nil else { return }
+            DispatchQueue.main.async { self?.lockIfDeferred() }
+        }
+    }
+
+    func lockOrDefer() {
+        if store.busy != nil { lockWhenIdle = true } else { lock() }
+    }
+
+    func cancelDeferredLock() { lockWhenIdle = false }
+
+    private func lockIfDeferred() {
+        if lockWhenIdle { lockWhenIdle = false; lock() }
     }
 
     static func loadConfig() -> VaultConfig? {
@@ -25,6 +43,20 @@ final class Session: ObservableObject {
 
     func lock() {
         store.lock()
+        pass = ""
+        tempPass = ""
+        stage = config == nil ? .setupKey : .terminal
+    }
+
+    // MARK: backup / restore (encrypted copy of the vault)
+    func backupVault(to dest: URL) async throws {
+        try await Task.detached { try VaultBackup.backup(to: dest) }.value
+    }
+
+    func restoreVault(from src: URL) async throws {
+        store.lock()
+        try await Task.detached { try VaultBackup.restore(from: src) }.value
+        config = Session.loadConfig()
         pass = ""
         tempPass = ""
         stage = config == nil ? .setupKey : .terminal
