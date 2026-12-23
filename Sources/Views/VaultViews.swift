@@ -2,26 +2,6 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 
-// Copies a picked photo/video (APFS clone, fast) so it can be encrypted from disk.
-struct PickedFile: Transferable {
-    let url: URL
-
-    static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(importedContentType: .movie) { PickedFile(url: try PickedFile.copy($0)) }
-        FileRepresentation(importedContentType: .image) { PickedFile(url: try PickedFile.copy($0)) }
-        FileRepresentation(importedContentType: .data) { PickedFile(url: try PickedFile.copy($0)) }
-    }
-
-    static func copy(_ r: ReceivedTransferredFile) throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dest = dir.appendingPathComponent(r.file.lastPathComponent)
-        try FileManager.default.copyItem(at: r.file, to: dest)
-        return dest
-    }
-}
-
 enum Share {
     static func present(_ url: URL) {
         guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
@@ -37,6 +17,20 @@ enum Share {
         vc.present(a, animated: true)
     }
 }
+
+extension Node {
+    var symbol: String {
+        guard let t = UTType(filenameExtension: ext) else { return "doc.fill" }
+        if t.conforms(to: .pdf) { return "doc.richtext.fill" }
+        if t.conforms(to: .audio) { return "waveform" }
+        if t.conforms(to: .archive) { return "doc.zipper" }
+        if t.conforms(to: .spreadsheet) { return "tablecells.fill" }
+        if t.conforms(to: .text) { return "doc.text.fill" }
+        return "doc.fill"
+    }
+}
+
+enum PickMode { case files, folder, backupDest, restoreSrc }
 
 struct VaultRoot: View {
     var body: some View {
@@ -139,7 +133,7 @@ struct RowLabel: View {
                 .frame(width: 56, height: 56)
                 .clipShape(shape)
         } else {
-            Image(systemName: "doc.fill")
+            Image(systemName: node.symbol)
                 .font(.title3)
                 .foregroundStyle(.white.opacity(0.7))
                 .frame(width: 56, height: 56)
@@ -202,13 +196,12 @@ struct FolderView: View {
     @State private var renaming: Node?
     @State private var toDelete: Node?
     @State private var moving: Node?
-    @State private var showPhotos = false
-    @State private var showFiles = false
-    @State private var picked: [PhotosPickerItem] = []
     @State private var opened: Opened?
     @State private var errorText: String?
+    @State private var notice: String?
+    @State private var preview: PreviewItem?
+    @State private var restoreCandidate: URL?
 
-    private let pickFilter: PHPickerFilter = .any(of: [PHPickerFilter.images, PHPickerFilter.videos])
     private let folderCols = [GridItem(.adaptive(minimum: 170), spacing: 12)]
     private let fileCols = [GridItem(.adaptive(minimum: 340), spacing: 10)]
 
@@ -222,6 +215,12 @@ struct FolderView: View {
     }
     private var deleteBinding: Binding<Bool> {
         Binding(get: { toDelete != nil }, set: { if !$0 { toDelete = nil } })
+    }
+    private var noticeBinding: Binding<Bool> {
+        Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })
+    }
+    private var restoreBinding: Binding<Bool> {
+        Binding(get: { restoreCandidate != nil }, set: { if !$0 { restoreCandidate = nil } })
     }
     private var errorBinding: Binding<Bool> {
         Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })
@@ -294,9 +293,7 @@ struct FolderView: View {
     private func fileRow(_ n: Node) -> some View {
         HStack(spacing: 0) {
             Button {
-                if n.isMedia {
-                    opened = Opened(id: media.firstIndex(where: { $0.id == n.id }) ?? 0)
-                }
+                openFile(n)
             } label: {
                 RowLabel(node: n)
             }
@@ -375,8 +372,9 @@ struct FolderView: View {
     private var fab: some View {
         Menu {
             Button("New Folder", systemImage: "folder.badge.plus") { text = ""; showNew = true }
-            Button("Import from Photos", systemImage: "photo") { showPhotos = true }
-            Button("Import from Files", systemImage: "doc") { showFiles = true }
+            Button("Import from Photos", systemImage: "photo") { openPhotos() }
+            Button("Import Files", systemImage: "doc") { openPicker(.files) }
+            Button("Import Folder", systemImage: "folder.badge.gearshape") { openPicker(.folder) }
         } label: {
             Image(systemName: "plus")
                 .font(.title2.weight(.bold))
@@ -406,6 +404,22 @@ struct FolderView: View {
                 }
             }
         }
+        ToolbarItem(placement: .topBarTrailing) {
+            if folder == nil { vaultMenu }
+        }
+    }
+
+    private var vaultMenu: some View {
+        Menu {
+            Button("Back up encrypted vault…", systemImage: "externaldrive.badge.plus") {
+                openPicker(.backupDest)
+            }
+            Button("Restore from backup…", systemImage: "arrow.counterclockwise") {
+                openPicker(.restoreSrc)
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
     }
 
     // MARK: modifier stages (kept small so the compiler can type-check them)
@@ -419,15 +433,6 @@ struct FolderView: View {
 
     private var stage2: some View {
         stage1
-            .photosPicker(isPresented: $showPhotos, selection: $picked,
-                          matching: pickFilter, preferredItemEncoding: .current)
-            .onChange(of: picked) { _, newItems in
-                if !newItems.isEmpty { importPicked(newItems) }
-            }
-            .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item],
-                          allowsMultipleSelection: true) { result in
-                if case .success(let urls) = result { importFiles(urls) }
-            }
     }
 
     private var stage3: some View {
@@ -437,6 +442,9 @@ struct FolderView: View {
             }
             .sheet(item: $moving) { n in
                 MoveSheet(node: n).environmentObject(store)
+            }
+            .fullScreenCover(item: $preview) { p in
+                FilePreview(item: p)
             }
     }
 
@@ -457,8 +465,21 @@ struct FolderView: View {
             }
     }
 
-    var body: some View {
+    private var stage5: some View {
         stage4
+            .confirmationDialog("Replace this vault with the backup?", isPresented: restoreBinding,
+                                titleVisibility: .visible, presenting: restoreCandidate) { url in
+                Button("Restore backup (replaces current vault)", role: .destructive) { runRestore(url) }
+            }
+            .alert("Done", isPresented: noticeBinding) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(notice ?? "")
+            }
+    }
+
+    var body: some View {
+        stage5
             .confirmationDialog("Delete this item?", isPresented: deleteBinding,
                                 titleVisibility: .visible, presenting: toDelete) { n in
                 Button("Delete \"\(n.name)\"", role: .destructive) { store.delete(n.id) }
@@ -471,21 +492,116 @@ struct FolderView: View {
     }
 
     // MARK: actions
-    private func importPicked(_ items: [PhotosPickerItem]) {
+    private func openFile(_ n: Node) {
+        if n.isMedia {
+            opened = Opened(id: media.firstIndex(where: { $0.id == n.id }) ?? 0)
+            return
+        }
+        Task { @MainActor in
+            store.busy = "Decrypting…"
+            store.progress = 0
+            do {
+                let url = try await store.export(n)
+                store.busy = nil
+                preview = PreviewItem(url: url)
+            } catch {
+                store.busy = nil
+                errorText = error.localizedDescription
+            }
+        }
+    }
+
+    /// Small delay so the menu has fully closed before a system picker appears
+    /// (presenting while a menu is still closing is what made "Open" do nothing on iPad).
+    private func later(_ work: @escaping () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    private func openPicker(_ mode: PickMode) {
+        let types: [UTType] = (mode == .files) ? [UTType.item] : [UTType.folder]
+        let multiple = (mode == .files || mode == .folder)
+        later {
+            DocPicker.shared.present(types: types, multiple: multiple) { urls in
+                handlePicked(mode, urls)
+            }
+        }
+    }
+
+    private func openPhotos() {
+        later {
+            PhotoPicker.shared.present { results in
+                importPicked(results)
+            }
+        }
+    }
+
+    private func handlePicked(_ mode: PickMode, _ urls: [URL]) {
+        guard let first = urls.first else { return }
+        switch mode {
+        case .files: importFiles(urls)
+        case .folder: importFolders(urls)
+        case .backupDest: runBackup(first)
+        case .restoreSrc:
+            _ = first.startAccessingSecurityScopedResource()
+            restoreCandidate = first
+        }
+    }
+
+    private func importFolders(_ urls: [URL]) {
         let parent = folder
         Task { @MainActor in
-            for (i, item) in items.enumerated() {
-                store.busy = "Encrypting \(i + 1) of \(items.count)…"
+            for url in urls {
+                let scoped = url.startAccessingSecurityScopedResource()
+                store.busy = "Encrypting folder…"
                 store.progress = 0
                 do {
-                    if let f = try await item.loadTransferable(type: PickedFile.self) {
-                        defer { try? FileManager.default.removeItem(at: f.url.deletingLastPathComponent()) }
-                        try await store.importFile(at: f.url, name: f.url.lastPathComponent, parent: parent)
-                    }
+                    try await store.importFolder(at: url, parent: parent)
+                } catch { errorText = error.localizedDescription }
+                if scoped { url.stopAccessingSecurityScopedResource() }
+            }
+            store.busy = nil
+        }
+    }
+
+    private func runBackup(_ url: URL) {
+        Task { @MainActor in
+            let scoped = url.startAccessingSecurityScopedResource()
+            store.busy = "Backing up encrypted vault…"
+            store.progress = 0
+            do {
+                try await session.backupVault(to: url)
+                notice = "Encrypted backup saved. Keep it somewhere safe - it opens only with your old passphrase and calculation."
+            } catch { errorText = error.localizedDescription }
+            store.busy = nil
+            if scoped { url.stopAccessingSecurityScopedResource() }
+        }
+    }
+
+    private func runRestore(_ url: URL) {
+        Task { @MainActor in
+            store.busy = "Restoring…"
+            store.progress = 0
+            do {
+                try await session.restoreVault(from: url)
+            } catch { errorText = error.localizedDescription }
+            store.busy = nil
+            url.stopAccessingSecurityScopedResource()
+        }
+    }
+
+    private func importPicked(_ results: [PHPickerResult]) {
+        let parent = folder
+        Task { @MainActor in
+            for (i, r) in results.enumerated() {
+                store.busy = "Encrypting \(i + 1) of \(results.count)…"
+                store.progress = 0
+                do {
+                    let url = try await PhotoPicker.load(r)
+                    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+                    try await store.importFile(at: url, name: url.lastPathComponent, parent: parent)
                 } catch { errorText = error.localizedDescription }
             }
             store.busy = nil
-            picked = []
         }
     }
 
