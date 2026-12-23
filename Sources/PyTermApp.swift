@@ -30,7 +30,8 @@ struct PyTermApp: App {
             .preferredColorScheme(.dark)
             .tint(Theme.accent)
             .onChange(of: phase) { _, p in
-                if p == .background { session.lock() }
+                if p == .background { session.lockOrDefer() }
+                else if p == .active { session.cancelDeferredLock() }
             }
         }
     }
