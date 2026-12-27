@@ -7,6 +7,9 @@ struct VaultConfig: Codable {
     var salt2: Data
     var check1: Data
     var check2: Data
+    /// v2 vaults: random master key wrapped by the passphrase+calculation key (lets you change them later).
+    /// nil = original format, where the derived key IS the master key.
+    var wrapped: Data? = nil
 }
 
 enum Paths {
@@ -23,6 +26,8 @@ enum Paths {
     }()
     static var config: URL { root.appendingPathComponent("c.dat") }
     static var index: URL { root.appendingPathComponent("i.dat") }
+    static var indexBackup: URL { root.appendingPathComponent("i.bak") }
+    static var configBackup: URL { root.appendingPathComponent("c.bak") }
     static func blob(_ name: String) -> URL { root.appendingPathComponent(name) }
 }
 
