@@ -47,12 +47,25 @@ struct VaultRoot: View {
 
 struct HeroCard: View {
     @EnvironmentObject var store: VaultStore
+    @AppStorage("lastBackup") private var lastBackup: Double = 0
 
     private var summary: String {
         let files = store.nodes.filter { !$0.isFolder }
         let bytes = files.reduce(Int64(0)) { $0 + $1.size }
         let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
         return "\(files.count) files · \(size)"
+    }
+
+    private var hasFiles: Bool { store.nodes.contains { !$0.isFolder } }
+
+    private var backupText: String {
+        if lastBackup == 0 { return "No backup yet - tap ⋯ to make one" }
+        let d = Date(timeIntervalSince1970: lastBackup)
+        return "Last backup " + d.formatted(.relative(presentation: .named))
+    }
+
+    private var backupOld: Bool {
+        lastBackup == 0 || Date().timeIntervalSince1970 - lastBackup > 30 * 86400
     }
 
     var body: some View {
@@ -66,6 +79,11 @@ struct HeroCard: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Vault unlocked").font(.headline)
                 Text(summary).font(.subheadline).foregroundStyle(.secondary)
+                if hasFiles {
+                    Text(backupText)
+                        .font(.caption)
+                        .foregroundStyle(backupOld ? Color.orange : Color.secondary)
+                }
             }
             Spacer(minLength: 0)
             Image(systemName: "checkmark.shield.fill")
@@ -74,6 +92,47 @@ struct HeroCard: View {
         }
         .padding(16)
         .card(radius: 24)
+    }
+}
+
+/// Shown when you press and hold a folder.
+struct FolderInfoPreview: View {
+    @EnvironmentObject var store: VaultStore
+    let node: Node
+
+    private func line(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).fontWeight(.semibold)
+        }
+        .font(.subheadline)
+    }
+
+    var body: some View {
+        let s = store.stats(of: node.id)
+        let size = ByteCountFormatter.string(fromByteCount: s.bytes, countStyle: .file)
+        let added = node.created.formatted(date: .abbreviated, time: .omitted)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Theme.tile(for: node.id))
+                        .frame(width: 46, height: 46)
+                    Image(systemName: "folder.fill").foregroundStyle(.white)
+                }
+                Text(node.name).font(.headline).lineLimit(2)
+            }
+            Divider()
+            line("Files", "\(s.files)")
+            line("Subfolders", "\(s.folders)")
+            line("Total size", size)
+            line("Added", added)
+        }
+        .padding(20)
+        .frame(width: 300)
+        .background(Color(red: 0.08, green: 0.09, blue: 0.14))
+        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -201,6 +260,9 @@ struct FolderView: View {
     @State private var notice: String?
     @State private var preview: PreviewItem?
     @State private var restoreCandidate: URL?
+    @State private var health: HealthReport?
+    @State private var showChange = false
+    @State private var lockAfterNotice = false
 
     private let folderCols = [GridItem(.adaptive(minimum: 170), spacing: 12)]
     private let fileCols = [GridItem(.adaptive(minimum: 340), spacing: 10)]
@@ -219,11 +281,15 @@ struct FolderView: View {
     private var noticeBinding: Binding<Bool> {
         Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })
     }
+    private var healthBinding: Binding<Bool> {
+        Binding(get: { health != nil }, set: { if !$0 { health = nil } })
+    }
     private var restoreBinding: Binding<Bool> {
         Binding(get: { restoreCandidate != nil }, set: { if !$0 { restoreCandidate = nil } })
     }
     private var errorBinding: Binding<Bool> {
-        Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })
+        Binding(get: { errorText != nil || store.problem != nil },
+                set: { if !$0 { errorText = nil; store.problem = nil } })
     }
 
     // MARK: sections
@@ -287,7 +353,21 @@ struct FolderView: View {
                 .buttonStyle(.plain)
             nodeMenu(n)
         }
-        .contextMenu { nodeActions(n) }
+        .contextMenu {
+            nodeActions(n)
+        } preview: {
+            FolderInfoPreview(node: n).environmentObject(store)
+        }
+    }
+
+    private func infoLine(_ n: Node) -> String {
+        if n.isFolder {
+            let st = store.stats(of: n.id)
+            let size = ByteCountFormatter.string(fromByteCount: st.bytes, countStyle: .file)
+            return "\(st.files) files · \(size)"
+        }
+        let size = ByteCountFormatter.string(fromByteCount: n.size, countStyle: .file)
+        return size + " · " + n.created.formatted(date: .abbreviated, time: .omitted)
     }
 
     private func fileRow(_ n: Node) -> some View {
@@ -307,6 +387,8 @@ struct FolderView: View {
 
     @ViewBuilder
     private func nodeActions(_ n: Node) -> some View {
+        Button(infoLine(n), systemImage: "info.circle") {}
+            .disabled(true)
         Button("Rename", systemImage: "pencil") { text = n.name; renaming = n }
         Button("Move", systemImage: "folder") { moving = n }
         if !n.isFolder {
@@ -417,6 +499,12 @@ struct FolderView: View {
             Button("Restore from backup…", systemImage: "arrow.counterclockwise") {
                 openPicker(.restoreSrc)
             }
+            Button("Check vault health", systemImage: "checkmark.shield") {
+                health = store.healthCheck()
+            }
+            Button("Change passphrase & code…", systemImage: "key") {
+                later { showChange = true }
+            }
         } label: {
             Image(systemName: "ellipsis.circle")
         }
@@ -472,14 +560,33 @@ struct FolderView: View {
                 Button("Restore backup (replaces current vault)", role: .destructive) { runRestore(url) }
             }
             .alert("Done", isPresented: noticeBinding) {
-                Button("OK", role: .cancel) {}
+                Button("OK", role: .cancel) {
+                    if lockAfterNotice { lockAfterNotice = false; session.lock() }
+                }
             } message: {
                 Text(notice ?? "")
             }
     }
 
-    var body: some View {
+    private var stage6: some View {
         stage5
+            .sheet(isPresented: $showChange) {
+                ChangeCodesSheet(onDone: { codesChanged() }).environmentObject(session)
+            }
+            .alert("Vault check", isPresented: healthBinding, presenting: health) { r in
+                if !r.missing.isEmpty {
+                    Button("Remove \(r.missing.count) broken entries", role: .destructive) {
+                        store.removeEntries(r.missing)
+                    }
+                }
+                Button("OK", role: .cancel) {}
+            } message: { r in
+                Text(healthSummary(r))
+            }
+    }
+
+    var body: some View {
+        stage6
             .confirmationDialog("Delete this item?", isPresented: deleteBinding,
                                 titleVisibility: .visible, presenting: toDelete) { n in
                 Button("Delete \"\(n.name)\"", role: .destructive) { store.delete(n.id) }
@@ -487,11 +594,29 @@ struct FolderView: View {
             .alert("Error", isPresented: errorBinding) {
                 Button("OK", role: .cancel) {}
             } message: {
-                Text(errorText ?? "")
+                Text(errorText ?? store.problem ?? "")
             }
     }
 
     // MARK: actions
+    private func healthSummary(_ r: HealthReport) -> String {
+        var parts = ["Checked \(r.files) files."]
+        if r.missing.isEmpty && r.damaged.isEmpty { parts.append("Everything looks healthy.") }
+        if !r.missing.isEmpty { parts.append("\(r.missing.count) entries have no data left and can't be recovered.") }
+        if !r.damaged.isEmpty {
+            let names = r.damaged.prefix(3).map { $0.name }.joined(separator: ", ")
+            parts.append("\(r.damaged.count) files have an unexpected size (\(names)). Restore them from a backup if they won't open.")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    private func codesChanged() {
+        later {
+            notice = "Passphrase and secret calculation changed. The vault will lock now - unlock with the new ones. Older backups still open with the OLD ones."
+            lockAfterNotice = true
+        }
+    }
+
     private func openFile(_ n: Node) {
         if n.isMedia {
             opened = Opened(id: media.firstIndex(where: { $0.id == n.id }) ?? 0)
@@ -570,6 +695,7 @@ struct FolderView: View {
             store.progress = 0
             do {
                 try await session.backupVault(to: url)
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "lastBackup")
                 notice = "Encrypted backup saved. Keep it somewhere safe - it opens only with your old passphrase and calculation."
             } catch { errorText = error.localizedDescription }
             store.busy = nil

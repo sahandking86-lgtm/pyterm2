@@ -1,6 +1,21 @@
 import SwiftUI
 
 enum Calc {
+    /// Lets you type a calculation with the normal keyboard (+ - * x /) and maps it to calculator symbols.
+    static func normalize(_ s: String) -> String {
+        var out = ""
+        for c in s {
+            switch c {
+            case " ", "\t": continue
+            case "*", "x", "X": out.append("×")
+            case "/": out.append("÷")
+            case "-": out.append("−")
+            default: out.append(c)
+            }
+        }
+        return out
+    }
+
     static func evaluate(_ s: String) -> String? {
         var nums: [Double] = []
         var ops: [Character] = []
@@ -79,6 +94,12 @@ struct CalculatorView: View {
         .frame(maxWidth: big ? 560 : .infinity)
         .frame(maxWidth: .infinity)
         .background(Color.black.ignoresSafeArea())
+        .alert("Vault problem", isPresented: Binding(get: { session.openError != nil },
+                                                      set: { if !$0 { session.openError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(session.openError ?? "")
+        }
     }
 
     private func keyFill(_ k: String) -> Color {
